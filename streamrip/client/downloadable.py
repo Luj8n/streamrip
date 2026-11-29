@@ -274,51 +274,46 @@ class TidalDownloadable(Downloadable):
             )
 
         # Support both single URL and list of segment URLs (for DASH)
-        self.is_segmented = isinstance(url, list)
-        if self.is_segmented:
+        self.segment_urls: list[str] | None
+        if isinstance(url, list):
+            if not url:
+                raise NonStreamableError("Tidal DASH manifest contains no segment URLs")
             self.segment_urls = url
-            self.url = url[0] if url else None  # For size() method
+            self.url = url[0]
+            self._size_base = None
         else:
             self.url = url
             self.segment_urls = None
-
-        if not self.is_segmented:
             self.downloadable = BasicDownloadable(session, url, self.extension, "tidal")
 
+    @property
+    def is_segmented(self) -> bool:
+        return self.segment_urls is not None
+
     async def _download(self, path: str, callback):
-        if self.is_segmented:
-            await self._download_segments(path, callback)
+        if self.segment_urls is not None:
+            await self._download_segments(path, callback, self.segment_urls)
         else:
             await self.downloadable._download(path, callback)
 
-    async def _download_segments(self, path: str, callback):
-        """Download DASH segments and concatenate them."""
-        segment_paths = []
-        combined_path = generate_temp_path(path)
-
-        try:
-            # Download all segments
-            for i, segment_url in enumerate(self.segment_urls):
-                segment_path = generate_temp_path(f"{segment_url}_{i}")
-                segment_paths.append(segment_path)
-
-                async with self.session.get(segment_url) as resp:
-                    resp.raise_for_status()
-                    async with aiofiles.open(segment_path, "wb") as f:
-                        content = await resp.read()
-                        await f.write(content)
-                        callback(len(content))
-
-            # Concatenate all segments into final file
+    async def _download_segments(self, path: str, callback, segment_urls: list[str]):
+        """Assemble the fragmented MP4 in order, then remux the original audio."""
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as temp_dir:
+            combined_path = os.path.join(temp_dir, "segments.mp4")
             async with aiofiles.open(combined_path, "wb") as outfile:
-                for segment_path in segment_paths:
-                    async with aiofiles.open(segment_path, "rb") as infile:
-                        content = await infile.read()
-                        await outfile.write(content)
+                for segment_url in segment_urls:
+                    async with self.session.get(segment_url) as resp:
+                        resp.raise_for_status()
+                        written = 0
+                        async for chunk in resp.content.iter_chunked(128 * 1024):
+                            await outfile.write(chunk)
+                            callback(len(chunk))
+                            written += len(chunk)
+                        if not written:
+                            raise OSError("Tidal returned an empty audio segment")
 
-            # Tidal DASH carries FLAC inside MP4; remux without re-encoding audio.
             process = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-v", "error", "-y",
+                "ffmpeg", "-v", "error", "-xerror", "-y",
                 "-i", combined_path,
                 "-map", "0:a:0",
                 "-c:a", "copy",
@@ -326,17 +321,15 @@ class TidalDownloadable(Downloadable):
                 path,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, error = await process.communicate()
+            try:
+                _, error = await process.communicate()
+            except asyncio.CancelledError:
+                if process.returncode is None:
+                    process.kill()
+                await process.wait()
+                raise
             if process.returncode:
-                raise NonStreamableError(f"Tidal DASH remux failed: {error.decode()}")
-
-        finally:
-            # Clean up temporary segment files
-            for segment_path in [*segment_paths, combined_path]:
-                try:
-                    os.remove(segment_path)
-                except FileNotFoundError:
-                    pass
+                raise NonStreamableError(f"Tidal DASH remux failed: {error.decode(errors='replace')}")
 
     @property
     def _size(self):

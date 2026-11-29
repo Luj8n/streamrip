@@ -129,7 +129,6 @@ class TidalPrompter(CredentialPrompter):
         c.refresh_token = info["refresh_token"]  # type: ignore
         c.token_expiry = info["token_expiry"]  # type: ignore
 
-        self.client._update_authorization_from_config()
         self.client.logged_in = True
         self.save()
 

@@ -175,10 +175,10 @@ To set the maximum quality, use the `--quality` option to `0, 1, 2, 3, 4`:
 
 | Quality ID | Audio Quality         | Available Sources                            |
 | ---------- | --------------------- | -------------------------------------------- |
-| 0          | 128 kbps MP3 or AAC   | Deezer, Tidal, SoundCloud (most of the time) |
+| 0          | 96–128 kbps AAC or MP3 | Deezer, Tidal, SoundCloud (most of the time) |
 | 1          | 320 kbps MP3 or AAC   | Deezer, Tidal, Qobuz, SoundCloud (rarely)    |
 | 2          | 16 bit, 44.1 kHz (CD) | Deezer, Tidal, Qobuz, SoundCloud (rarely)    |
-| 3          | 24 bit, ≤ 96 kHz      | Tidal (MQA), Qobuz, SoundCloud (rarely)      |
+| 3          | Hi-res audio          | Tidal (FLAC up to 24-bit/192 kHz), Qobuz (up to 96 kHz), SoundCloud (rarely) |
 | 4          | 24 bit, ≤ 192 kHz     | Qobuz                                        |
 
 ```bash

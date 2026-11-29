@@ -49,7 +49,8 @@ app_id = ""
 secrets = []
 
 [tidal]
-# 0: 256kbps AAC, 1: 320kbps AAC, 2: 16/44.1 "HiFi" FLAC, 3: 24/44.1 "MQA" FLAC
+# Tidal quality levels are 0 for 96 kbps AAC, 1 for 320 kbps AAC,
+# 2 for CD-quality FLAC, and 3 for HiRes FLAC (up to 24-bit/192 kHz).
 quality = 3
 # This will download videos included in Video Albums.
 download_videos = true

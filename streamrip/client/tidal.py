@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import time
-from json import JSONDecodeError
+from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 import aiohttp
@@ -17,6 +17,9 @@ from .downloadable import TidalDownloadable
 logger = logging.getLogger("streamrip")
 
 BASE = "https://api.tidalhifi.com/v1"
+TRACK_MANIFESTS_URL = "https://openapi.tidal.com/v2/trackManifests"
+AUDIO_FORMATS = ("HEAACV1", "AACLC", "FLAC", "FLAC_HIRES")
+QUALITY_NAMES = ("LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS")
 AUTH_URL = "https://auth.tidal.com/v1/oauth2"
 
 CLIENT_ID = base64.b64decode("ZlgySnhkbW50WldLMGl4VA==").decode("iso-8859-1")
@@ -85,16 +88,12 @@ class TidalClient(Client):
         if media_type in ("playlist", "album"):
             # TODO: move into new method and make concurrent
             resp = await self._api_request(f"{url}/items")
-            tracks_left = item["numberOfTracks"]
-            if tracks_left > 100:
-                offset = 0
-                while tracks_left > 0:
-                    offset += 100
-                    tracks_left -= 100
-                    items_resp = await self._api_request(
-                        f"{url}/items", {"offset": offset}
-                    )
-                    resp["items"].extend(items_resp["items"])
+            total_items = resp.get("totalNumberOfItems")
+            if total_items is None:
+                total_items = item["numberOfTracks"]
+            for offset in range(100, total_items, 100):
+                items_resp = await self._api_request(f"{url}/items", {"offset": offset})
+                resp["items"].extend(items_resp["items"])
 
             item["tracks"] = [item["item"] for item in resp["items"]]
         elif media_type == "artist":
@@ -194,62 +193,61 @@ class TidalClient(Client):
         return []
 
     async def get_downloadable(self, track_id: str, quality: int):
-        # Map generic quality int to Tidal-specific format
-        quality_map = ["LOW", "HIGH", "LOSSLESS", "HI_RES_LOSSLESS"]
-        tidal_quality = quality_map[quality]
-
+        # A non-adaptive manifest contains the best available requested format.
+        quality = min(quality, self.max_quality)
+        path = f"{TRACK_MANIFESTS_URL}/{track_id}"
         params = {
-            "audioquality": tidal_quality,
-            "playbackmode": "STREAM",
-            "assetpresentation": "FULL",
+            "formats": AUDIO_FORMATS[:quality + 1],
+            "usage": "PLAYBACK",
+            "manifestType": "MPEG_DASH",
+            "uriScheme": "DATA",
+            "adaptive": "false",
         }
+        headers = {
+            **self._api_headers(),
+            "Accept": "application/vnd.api+json",
+            "x-playback-session-id": str(uuid4()),
+        }
+        resp = await self._request_with_retry(
+            lambda: self.session.get(path, params=params, headers=headers), path
+        )
+        attrs = (resp.get("data") or {}).get("attributes") or {}
+        if attrs.get("trackPresentation") != "FULL":
+            raise NonStreamableError(f"Tidal did not offer the full track {track_id}")
 
-        try:
-            resp = await self._api_request(
-                f"tracks/{track_id}/playbackinfo", params
-            )
-            manifest_b64 = resp["manifest"]
-            manifest_mime = resp.get("manifestMimeType", "application/vnd.tidal.bts")
+        prefix, _, manifest = (attrs.get("uri") or "").partition(",")
+        if prefix != "data:application/dash+xml;base64" or not manifest:
+            raise NonStreamableError(f"Tidal returned an unsupported manifest for track {track_id}")
 
-            # Parse manifest based on MIME type
-            if manifest_mime == "application/dash+xml":
-                manifest_data = await self._parse_dash_manifest(manifest_b64)
-            else:  # application/vnd.tidal.bts or fallback
-                manifest_decoded = base64.b64decode(manifest_b64).decode("utf-8")
-                manifest_data = json.loads(manifest_decoded)
-
-        except (KeyError, JSONDecodeError) as e:
-            error_msg = resp.get("userMessage", str(e)) if 'resp' in locals() else str(e)
-            if isinstance(e, KeyError):
-                raise Exception(f"Missing manifest data: {error_msg}")
-            else:  # JSONDecodeError
-                raise Exception(f"Failed to decode manifest for track {track_id}: {error_msg}")
-
-        # Handle both single URL and URL list formats
-        urls = manifest_data.get("urls", [])
-        if isinstance(urls, list) and len(urls) > 0:
-            url = urls if manifest_mime == "application/dash+xml" else urls[0]
-        else:
-            url = None
-
-        actual_quality = quality_map.index(resp["audioQuality"])
+        formats = [fmt for fmt in params["formats"] if fmt in (attrs.get("formats") or [])]
+        if not formats:
+            raise NonStreamableError(f"No requested Tidal audio format returned for track {track_id}")
+        audio = self._parse_dash_manifest(manifest, formats)
+        audio_format = audio["format"]
+        actual_quality = AUDIO_FORMATS.index(audio_format)
+        codec = audio["codecs"].lower()
+        valid_codec = codec == "flac" if actual_quality >= 2 else codec.startswith("mp4a.40.")
+        if not valid_codec:
+            raise NonStreamableError(f"Tidal manifest codec disagrees with {audio_format} for track {track_id}")
         if actual_quality < quality:
-            message = f"Tidal returned {resp['audioQuality']} instead of {tidal_quality} for track {track_id}."
+            message = (
+                f"Tidal returned {QUALITY_NAMES[actual_quality]} instead of "
+                f"{QUALITY_NAMES[quality]} for track {track_id}."
+            )
             if not self.config.lower_quality_if_not_available:
                 raise NonStreamableError(message)
             logger.warning(message)
-        if manifest_data.get("encryptionType", "NONE") != "NONE":
-            raise NonStreamableError("Tidal returned an unsupported encrypted stream")
 
         downloadable = TidalDownloadable(
             self.session,
-            url=url,
-            codec=manifest_data["codecs"],
-            restrictions=manifest_data.get("restrictions"),
+            url=audio["urls"],
+            codec=audio["codecs"],
+            restrictions=None,
             quality=actual_quality,
         )
-        downloadable.bit_depth = resp.get("bitDepth")
-        downloadable.sampling_rate = resp["sampleRate"] / 1000 if resp.get("sampleRate") else None
+        downloadable.bit_depth = audio["bit_depth"]
+        downloadable.sampling_rate = audio["sample_rate"] / 1000 if audio["sample_rate"] else None
+        downloadable._size = audio["estimated_size"]
         return downloadable
 
     async def get_video_file_url(self, video_id: str) -> str:
@@ -279,14 +277,11 @@ class TidalClient(Client):
 
         return last_match.group(1)
 
-    async def _parse_dash_manifest(self, manifest_b64: str) -> dict:
-        """Parse DASH XML manifest into a format compatible with TidalDownloadable.
-
-        DASH manifests use MPEG-DASH format with segment templates.
-        Returns a dict with: urls (list of segment URLs), codecs, encryptionType
-        """
+    @staticmethod
+    def _parse_dash_manifest(manifest_b64: str, formats: list[str]) -> dict:
+        """Read the selected audio representation and expand its segment timeline."""
         try:
-            manifest_xml = base64.b64decode(manifest_b64).decode("utf-8")
+            manifest_xml = base64.b64decode(manifest_b64, validate=True)
             root = ET.fromstring(manifest_xml)
 
             # Define XML namespace for DASH
@@ -294,42 +289,69 @@ class TidalClient(Client):
 
             if root.find(".//mpd:ContentProtection", ns) is not None:
                 raise NonStreamableError("Tidal returned an unsupported encrypted DASH stream")
-            representations = root.findall(".//mpd:Representation", ns)
-            if not representations:
-                raise NonStreamableError("No Representation found in DASH manifest")
-            representation = max(representations, key=lambda rep: int(rep.get("bandwidth", "0")))
+            if len(root.findall("mpd:Period", ns)) != 1:
+                raise NonStreamableError("Expected one period in Tidal DASH manifest")
+            # A quiet FLAC recording can have a lower bitrate than an AAC encode.
+            # Rank the requested tiers first, then compare bitrate within a tier.
+            candidates = []
+            for rep in root.findall(".//mpd:Representation", ns):
+                fmt = rep.get("id", "").split(",")[0]
+                if fmt not in AUDIO_FORMATS and len(formats) == 1:
+                    fmt = formats[0]
+                if fmt in formats:
+                    candidates.append((fmt, rep))
+            if not candidates:
+                raise NonStreamableError("No matching audio representation in Tidal DASH manifest")
+            audio_format, representation = max(
+                candidates,
+                key=lambda pair: (AUDIO_FORMATS.index(pair[0]), int(pair[1].get("bandwidth", "0"))),
+            )
 
             # Extract codec info
-            codecs = representation.get("codecs", "flac")
+            codecs = representation.get("codecs")
+            if not codecs:
+                raise NonStreamableError("Tidal DASH representation is missing its codec")
+            representation_id = representation.get("id", "")
+            # TIDAL labels FLAC representations as format,sampleRate,bitDepth.
+            fields = representation_id.split(",")
+            bit_depth = int(fields[2]) if len(fields) == 3 and fields[2].isdigit() else None
 
             # Find SegmentTemplate
             segment_template = representation.find(".//mpd:SegmentTemplate", ns)
             if segment_template is None:
-                raise Exception("No SegmentTemplate found in DASH manifest")
+                raise NonStreamableError("No SegmentTemplate found in DASH manifest")
 
             # Get media URL template and initialization URL
             media_template = segment_template.get("media")
             initialization = segment_template.get("initialization")
             if not media_template or not initialization:
                 raise NonStreamableError("Tidal DASH manifest is missing segment URLs.")
-            start_number = int(segment_template.get("startNumber", "0"))
+            start_number = int(segment_template.get("startNumber", "1"))
 
             # Get SegmentTimeline to determine number of segments
             timeline = segment_template.find("mpd:SegmentTimeline", ns)
             if timeline is None:
-                raise Exception("No SegmentTimeline found in DASH manifest")
+                raise NonStreamableError("No SegmentTimeline found in DASH manifest")
 
             segments = timeline.findall("mpd:S", ns)
+
+            if not segments:
+                raise NonStreamableError("Tidal DASH timeline contains no media segments")
 
             # Calculate total number of segments from timeline
             segment_urls = [initialization]
             segment_number = start_number
 
+            duration_ticks = 0
             for seg in segments:
                 repeat = int(seg.get("r", "0"))
                 if repeat < 0:
                     raise NonStreamableError("Unsupported open-ended Tidal DASH timeline")
                 num_segments = repeat + 1
+                duration = int(seg.get("d", "0"))
+                if duration <= 0:
+                    raise NonStreamableError("Invalid Tidal DASH segment duration")
+                duration_ticks += duration * num_segments
 
                 for _ in range(num_segments):
                     # Replace $Number$ placeholder with actual segment number
@@ -339,15 +361,22 @@ class TidalClient(Client):
 
             if any("$" in url for url in segment_urls):
                 raise NonStreamableError("Unsupported Tidal DASH URL template")
+            # HEAD on the initialization segment only measures the MP4 header.
+            timescale = int(segment_template.get("timescale", "1"))
+            if timescale <= 0:
+                raise NonStreamableError("Invalid Tidal DASH timescale")
+            bandwidth = int(representation.get("bandwidth", "0"))
             return {
+                "format": audio_format,
+                "bit_depth": bit_depth,
+                "sample_rate": int(representation.get("audioSamplingRate", "0")),
+                "estimated_size": duration_ticks * bandwidth // (timescale * 8),
                 "urls": segment_urls,
                 "codecs": codecs,
-                "encryptionType": "NONE",
-                "mimeType": f"audio/{codecs}",
             }
 
-        except ET.ParseError as e:
-            raise Exception(f"Failed to parse DASH XML manifest: {e}")
+        except (ET.ParseError, ValueError) as e:
+            raise NonStreamableError("Invalid Tidal DASH manifest") from e
 
     # ---------- Login Utilities ---------------
 
@@ -376,7 +405,6 @@ class TidalClient(Client):
         c.user_id = resp["userId"]
         c.country_code = resp["countryCode"]
         c.access_token = token
-        self._update_authorization_from_config()
 
     async def _get_login_link(self) -> str:
         data = {
@@ -391,10 +419,9 @@ class TidalClient(Client):
         device_code = resp["deviceCode"]
         return f"https://{device_code}"
 
-    def _update_authorization_from_config(self):
-        self.session.headers.update(
-            {"authorization": f"Bearer {self.config.access_token}"},
-        )
+    def _api_headers(self):
+        # The shared session also downloads media and artwork from CDN URLs.
+        return {"Authorization": f"Bearer {self.config.access_token}"}
 
     async def _get_auth_status(self, device_code) -> tuple[int, dict[str, int | str]]:
         """Check if the user has logged in inside the browser.
@@ -460,7 +487,6 @@ class TidalClient(Client):
         saved.token_expiry = c.token_expiry
         self.global_config.file.set_modified()
         self.global_config.save_file()
-        self._update_authorization_from_config()
 
     async def _get_device_code(self) -> tuple[str, str]:
         """Get the device code that will be used to log in on the browser."""
@@ -497,7 +523,7 @@ class TidalClient(Client):
         params.setdefault("limit", 100)
 
         return await self._request_with_retry(
-            lambda: self.session.get(f"{base}/{path}", params=params), 
+            lambda: self.session.get(f"{base}/{path}", params=params, headers=self._api_headers()),
             path
         )
 
