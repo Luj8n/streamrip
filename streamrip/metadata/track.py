@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .album import AlbumMetadata
-from .util import safe_get, typed
+from .util import get_quality_id, safe_get, typed
 
 logger = logging.getLogger("streamrip")
 
@@ -95,7 +95,7 @@ class TrackMetadata:
 
         info = TrackInfo(
             id=track_id,
-            quality=album.info.quality,
+            quality=get_quality_id(bit_depth, sampling_rate) if bit_depth and sampling_rate else album.info.quality,
             streamable=streamable,
             bit_depth=bit_depth,
             explicit=explicit,

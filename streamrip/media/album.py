@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import os
-from dataclasses import dataclass
+import shutil
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional
 
-from .. import progress
+from .. import converter, progress
 from ..client import Client
 from ..config import Config
 from ..console import console
@@ -130,13 +131,16 @@ class PendingAlbum(Pending):
         
         folder = self.config.session.downloads.folder
         album_folder = self._album_folder(folder, meta)
-        embed_cover, _ = await download_artwork(
+        embed_cover, saved_cover = await download_artwork(
             self.client.session,
             artwork_tempdir(),
             meta.covers,
             self.config.session.artwork,
             for_playlist=False,
         )
+        if self.client.source == "qobuz" and saved_cover and not self.config.session.cli.dry_run:
+            os.makedirs(album_folder, exist_ok=True)
+            shutil.copyfile(saved_cover, os.path.join(album_folder, "cover.jpg"))
         pending_tracks = [
             PendingTrack(
                 id,
@@ -155,6 +159,29 @@ class PendingAlbum(Pending):
         config = self.config.session
         if config.downloads.source_subdirectories:
             parent = os.path.join(parent, self.client.source.capitalize())
+        if self.client.source == "qobuz":
+            # Name the whole release once, respecting the requested output format.
+            info = replace(meta.info)
+            quality = config.qobuz.quality
+            if quality == 1:
+                info.container, info.bit_depth, info.sampling_rate = "MP3", None, None
+            elif quality == 2:
+                info.bit_depth = 16
+                if info.sampling_rate:
+                    info.sampling_rate = min(info.sampling_rate, 44.1)
+            elif quality == 3 and info.sampling_rate:
+                info.sampling_rate = min(info.sampling_rate, 96)
+            if config.conversion.enabled:
+                codec = converter.get(config.conversion.codec)
+                info.container = codec.container.upper()
+                if codec.lossless:
+                    if info.bit_depth and config.conversion.bit_depth:
+                        info.bit_depth = min(info.bit_depth, config.conversion.bit_depth)
+                    if info.sampling_rate and config.conversion.sampling_rate:
+                        info.sampling_rate = min(info.sampling_rate, config.conversion.sampling_rate / 1000)
+                else:
+                    info.bit_depth = info.sampling_rate = None
+            meta = replace(meta, info=info)
         formatter = config.filepaths.folder_format
         folder = clean_filepath(
             meta.format_folder_path(formatter), config.filepaths.restrict_characters

@@ -5,6 +5,7 @@ import tempfile
 from dataclasses import dataclass, replace
 
 from mutagen import File
+from mutagen.flac import FLAC
 
 from .. import converter
 from ..client import Client, Downloadable
@@ -194,7 +195,11 @@ class Track(Media):
                 raise SkipTrackError(error_msg)
             raise RuntimeError(error_msg)
         else:
-            quality_desc = get_quality_description(self.downloadable.source, self.downloadable.quality)
+            if self.downloadable.extension == "flac":
+                info = FLAC(self.download_path).info
+                quality_desc = f"FLAC {info.bits_per_sample}-bit/{info.sample_rate / 1000:g}kHz"
+            else:
+                quality_desc = get_quality_description(self.downloadable.source, self.downloadable.quality)
             logger.info(f"Audio validation passed for '{self.meta.title}' by {self.meta.artist} [{quality_desc}] (method: {validation_result.validation_method})")
 
 
@@ -311,7 +316,7 @@ class PendingTrack(Pending):
             folder,
             self.cover_path,
             self.db,
-            organize_by_album=True,
+            organize_by_album=source != "qobuz",
         )
 
 
