@@ -2,7 +2,7 @@ import logging
 import os
 import shutil
 import tempfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 from mutagen import File
 from mutagen.flac import FLAC
@@ -22,6 +22,22 @@ from .artwork import artwork_tempdir, download_artwork
 from .media import Media, Pending
 
 logger = logging.getLogger("streamrip")
+
+# These services can return different formats across one release. Album.postprocess
+# chooses the shared destination after all tracks have finished.
+ALBUM_FORMAT_SOURCES = frozenset({"tidal", "deezer"})
+
+
+def audio_properties(path: str) -> tuple[str, int | None, float | None]:
+    """Read the actual output format, including any conversion."""
+    audio = File(path)
+    if audio is None:
+        raise ValueError(f"Cannot determine downloaded audio properties for {path}")
+    container = os.path.splitext(path)[1][1:].upper()
+    lossless = container == "FLAC" or getattr(audio.info, "codec", None) == "alac"
+    bits = getattr(audio.info, "bits_per_sample", None) if lossless else None
+    rate = getattr(audio.info, "sample_rate", None)
+    return container, bits or None, rate / 1000 if rate else None
 
 
 @dataclass(slots=True)
@@ -78,24 +94,15 @@ class Track(Media):
                 remove_title(self.meta.title)
 
     def _set_album_folder_from_audio(self):
-        audio = File(self.download_path)
-        if audio is None:
-            raise ValueError("Cannot determine downloaded audio properties")
-        container = os.path.splitext(self.download_path)[1][1:].upper()
-        lossless = container == "FLAC" or getattr(audio.info, "codec", None) == "alac"
-        info = replace(
-            self.meta.album.info,
-            container=container,
-            bit_depth=(getattr(audio.info, "bits_per_sample", None) or None) if lossless else None,
-            sampling_rate=audio.info.sample_rate / 1000,
-        )
-        album = replace(self.meta.album, info=info)
+        album = self.meta.album
         config = self.config.session
         parent = config.downloads.folder
         if config.downloads.source_subdirectories:
             parent = os.path.join(parent, self.downloadable.source.capitalize())
         folder = os.path.join(parent, clean_filepath(
-            album.format_folder_path(config.filepaths.folder_format),
+            album.format_folder_path(
+                config.filepaths.folder_format, audio_formats=[audio_properties(self.download_path)]
+            ),
             config.filepaths.restrict_characters,
         ))
         os.makedirs(folder, exist_ok=True)
@@ -316,7 +323,7 @@ class PendingTrack(Pending):
             folder,
             self.cover_path,
             self.db,
-            organize_by_album=source != "qobuz",
+            organize_by_album=source != "qobuz" and source not in ALBUM_FORMAT_SOURCES,
         )
 
 

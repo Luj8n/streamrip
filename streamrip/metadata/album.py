@@ -15,6 +15,14 @@ COPYRIGHT = "\u00a9"
 logger = logging.getLogger("streamrip")
 
 
+def _quality_range(values: tuple[int | float | None, ...]) -> str | int | float:
+    known = [value for value in values if value is not None]
+    if not known:
+        return "Unknown"
+    low, high = min(known), max(known)
+    if low != high:
+        return f"{low:g}-{high:g}"
+    return int(low) if low.is_integer() else low
 
 
 @dataclass(slots=True)
@@ -67,7 +75,12 @@ class AlbumMetadata:
     def get_copyright(self) -> str | None:
         return self.copyright
 
-    def format_folder_path(self, formatter: str) -> str:
+    def format_folder_path(
+        self,
+        formatter: str,
+        *,
+        audio_formats: list[tuple[str, int | None, float | None]] | None = None,
+    ) -> str:
         # Available keys: "albumartist", "title", "year", "bit_depth", "sampling_rate",
         # "id", "albumcomposer", "releasetype"
 
@@ -96,6 +109,12 @@ class AlbumMetadata:
             "container": self.info.container,
             "releasetype": releasetype_formatted,
         }
+
+        if audio_formats:
+            containers, depths, rates = zip(*audio_formats, strict=True)
+            info["container"] = "-".join(sorted(set(containers)))
+            info["bit_depth"] = _quality_range(depths)
+            info["sampling_rate"] = _quality_range(rates)
 
         return clean_filepath(formatter.format(**info))
 

@@ -2,8 +2,9 @@ import asyncio
 import logging
 import os
 import shutil
+from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Optional
+from pathlib import Path
 
 from .. import converter, progress
 from ..client import Client
@@ -11,14 +12,11 @@ from ..config import Config
 from ..console import console
 from ..db import Database
 from ..exceptions import NonStreamableError
-from ..filepath_utils import clean_filepath
+from ..filepath_utils import clean_filename, clean_filepath
 from ..metadata import AlbumMetadata
 from .artwork import artwork_tempdir, download_artwork
 from .media import Media, Pending
-from .track import PendingTrack
-
-if TYPE_CHECKING:
-    from ..download_task import DownloadTask
+from .track import ALBUM_FORMAT_SOURCES, PendingTrack, audio_properties
 
 logger = logging.getLogger("streamrip")
 
@@ -31,7 +29,7 @@ class Album(Media):
     # folder where the tracks will be downloaded
     folder: str
     db: Database
-
+    saved_cover: str | None = None
 
     async def preprocess(self):
         progress.add_title(self.meta.album)
@@ -40,7 +38,7 @@ class Album(Media):
 
     async def download(self):
         """No-op: Track downloads are now handled by Main's queue system."""
-        logger.debug(f"Album.download() called - tracks are handled by Main's queue system")
+        logger.debug("Album.download() called - tracks are handled by Main's queue system")
         # Note: Individual tracks are queued by Main, not by Album
 
     async def _print_dry_run_info(self):
@@ -56,6 +54,53 @@ class Album(Media):
             console.print(f"  Source: {self.tracks[0].client.source}")
         console.print(f"  Folder: [dim]{self.folder}[/dim]")
         console.print("")
+
+    def _finish_album_folder(self, all_downloaded: bool):
+        # Only the finished files reflect track-level fallbacks and conversions.
+        staging = Path(self.folder)
+        files = [
+            path
+            for pattern in ("*", "Disc [0-9]*/*")
+            for path in staging.glob(pattern)
+            if path.suffix.lower() in {".flac", ".m4a", ".mp3", ".ogg", ".opus"}
+            and path.is_file()
+            and not path.is_symlink()
+            and not path.parent.is_symlink()
+        ]
+        if not files:
+            return
+        if not all_downloaded and len(files) < len(self.tracks):
+            logger.warning("Keeping partial album in %s for the next run", staging)
+            return
+
+        config = self.config.session
+        name = self.meta.format_folder_path(
+            config.filepaths.folder_format,
+            audio_formats=[audio_properties(str(path)) for path in files],
+        )
+        target = staging.parent / clean_filepath(name, config.filepaths.restrict_characters)
+        if self.saved_cover:
+            shutil.copyfile(self.saved_cover, staging / "cover.jpg")
+            files.append(staging / "cover.jpg")
+
+        if not target.exists():
+            # Publish the entire release in one rename, including disc subfolders.
+            target.parent.mkdir(parents=True, exist_ok=True)
+            staging.rename(target)
+        elif target != staging:
+            # A custom template can put several releases in the same folder.
+            for path in files:
+                destination = target / path.relative_to(staging)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(path, destination)
+            for directory in {path.parent for path in files} - {staging}:
+                with suppress(OSError):
+                    directory.rmdir()
+            with suppress(OSError):
+                staging.rmdir()
+        self.folder = str(target)
+        for track in self.tracks:
+            track.folder = self.folder
 
     async def postprocess(self):
         progress.remove_title(self.meta.album)
@@ -74,6 +119,9 @@ class Album(Media):
         downloaded_tracks = sum(1 for track_id in track_ids if self.db.downloaded(track_id, source))
         total_tracks = len(track_ids)
 
+        if source in ALBUM_FORMAT_SOURCES:
+            await asyncio.to_thread(self._finish_album_folder, downloaded_tracks == total_tracks)
+
         # Only mark complete if ALL tracks succeeded
         if downloaded_tracks == total_tracks and total_tracks > 0:
             # Get album ID from meta or first track's album info
@@ -84,7 +132,7 @@ class Album(Media):
                 self.db.set_release_downloaded(album_id, "album", source, total_tracks)
                 logger.info(f"Album {album_id} fully downloaded ({total_tracks} tracks) - marked as complete")
             else:
-                logger.debug(f"Album completed but no ID available for tracking")
+                logger.debug("Album completed but no ID available for tracking")
 
 
 @dataclass(slots=True)
@@ -122,15 +170,23 @@ class PendingAlbum(Pending):
 
         tracklist = [track["id"] for track in resp["tracks"]]
         
-        # Check if all tracks are already downloaded (edge case for pre-optimization downloads)
-        all_tracks_downloaded = all(self.db.downloaded(track_id, self.client.source) for track_id in tracklist)
-        if all_tracks_downloaded and len(tracklist) > 0:
+        folder = self.config.session.downloads.folder
+        album_folder = self._album_folder(folder, meta)
+        all_tracks_downloaded = all(
+            self.db.downloaded(track_id, self.client.source) for track_id in tracklist
+        )
+        # A previous run may have stopped after the last track was recorded
+        # but before the album was moved into its final folder.
+        unfinished = (
+            all_tracks_downloaded
+            and self.client.source in ALBUM_FORMAT_SOURCES
+            and await asyncio.to_thread(os.path.isdir, album_folder)
+        )
+        if all_tracks_downloaded and tracklist and not unfinished:
             logger.info(f"Album {self.id} has all tracks already downloaded - marking as complete")
             self.db.set_release_downloaded(self.id, "album", self.client.source, len(tracklist))
             return None
         
-        folder = self.config.session.downloads.folder
-        album_folder = self._album_folder(folder, meta)
         embed_cover, saved_cover = await download_artwork(
             self.client.session,
             artwork_tempdir(),
@@ -153,12 +209,20 @@ class PendingAlbum(Pending):
             )
             for id in tracklist
         ]
-        return Album(meta, pending_tracks, self.config, album_folder, self.db)
+        return Album(meta, pending_tracks, self.config, album_folder, self.db, saved_cover)
 
     def _album_folder(self, parent: str, meta: AlbumMetadata) -> str:
         config = self.config.session
         if config.downloads.source_subdirectories:
             parent = os.path.join(parent, self.client.source.capitalize())
+        if self.client.source in ALBUM_FORMAT_SOURCES and not config.cli.dry_run:
+            # Keep completed tracks together across retries without scanning
+            # other releases that happen to have the same title.
+            pending = clean_filename(
+                f"{self.client.source.upper()} {meta.info.id} (incomplete) - {meta.album}",
+                config.filepaths.restrict_characters,
+            )
+            return os.path.join(parent, pending)
         if self.client.source == "qobuz":
             # Name the whole release once, respecting the requested output format.
             info = replace(meta.info)

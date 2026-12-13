@@ -29,6 +29,7 @@ A scriptable stream downloader for Qobuz, Tidal, Deezer and SoundCloud.
 
   - Extended placeholders: `{releasetype}`, `{upc}` with correct casing.
   - More accurate container detection (real downloadable format per track).
+  - TIDAL and Deezer albums stay together. After the queue finishes, `{container}`, `{bit_depth}` and `{sampling_rate}` reflect the finished files, for example `[FLAC] [16-24B-44.1kHz]` or `[FLAC-MP3] [16B-44.1kHz]`. If a download stops early, run the album again to resume from its `(incomplete)` folder.
   - Enables richer file/folder naming schemes.
 
 - **Download performance & reliability**
